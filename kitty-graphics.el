@@ -88,6 +88,10 @@
 (defvar org-format-latex-options)
 (defvar org-format-latex-header)
 (defvar org-preview-latex-process-alist)
+(defvar org-preview-latex-default-process)
+(declare-function org-latex-preview "org" (&optional arg))
+(declare-function org-compile-file-commands "org-macs"
+                  (source process ext &optional spec err-msg))
 (declare-function org-combine-plists "org-macs" (&rest plists))
 (declare-function org-get-heading "org" (&optional no-tags no-todo no-priority no-comment))
 (declare-function org-link-display-format "ol" (s))
@@ -5940,6 +5944,90 @@ images fit in."
                (fit (min 1.0 (/ (float (car box)) cols) (/ (float (cdr box)) rows))))
           (cons (max 1 (round (* cols fit))) (max 1 (round (* rows fit)))))))))
 
+(defvar kitty-graphics--latex-batch nil
+  "A list whose car collects the jobs of the previews being made.
+Nil to make previews synchronously.")
+
+(defvar kitty-graphics--latex-failed (make-hash-table :test 'equal)
+  "The images whose commands failed, which previews do not try to make again.")
+
+(defvar kitty-graphics--latex-queued nil
+  "The jobs waiting for a process: (DIRECTORY COMMANDS FROM TO DONE).")
+
+(defvar kitty-graphics--latex-processes 0)
+
+(defconst kitty-graphics--latex-max-processes 4)
+
+(defun kitty-graphics--latex-queue (create string tofile &rest args)
+  "Collect the commands with which CREATE makes TOFILE from STRING.
+CREATE is `org-create-formula-image', which writes the LaTeX file and
+formats the commands as it always does; they then run in the background,
+where LaTeX does not hold up Emacs.  ARGS are CREATE's other arguments."
+  (let* ((type (or (nth 2 args) org-preview-latex-default-process))
+         (info (cdr (assq type org-preview-latex-process-alist))))
+    (cond
+     ((or (null kitty-graphics--latex-batch)
+          (not (cl-every #'stringp (append (plist-get info :latex-compiler)
+                                           (plist-get info :image-converter)
+                                           (plist-get info :transparent-image-converter)))))
+      (apply create string tofile args))
+     ((gethash tofile kitty-graphics--latex-failed) nil)
+     (t
+      (let (commands output directory)
+        (cl-letf (((symbol-function 'org-compile-file)
+                   (lambda (source process ext &optional err-msg _log-buf spec)
+                     (setq directory default-directory
+                           commands (append commands (org-compile-file-commands
+                                                      source process ext spec err-msg))
+                           output (concat (file-name-sans-extension source) "." ext)))))
+          ;; Catch the failed copy of the image yet to be made, which
+          ;; comes before org deletes the LaTeX file
+          (condition-case nil
+              (apply create string tofile args)
+            (file-missing nil)))
+        (when output
+          (push (list directory commands output tofile) (car kitty-graphics--latex-batch))))))))
+
+(defun kitty-graphics--latex-run (jobs buffer start stop)
+  "Run JOBS in the background, then preview START..STOP of BUFFER again."
+  (let ((left (length jobs)))
+    (dolist (job jobs)
+      (setq kitty-graphics--latex-queued
+            (append kitty-graphics--latex-queued
+                    (list (append job
+                                  (list (lambda ()
+                                          (when (and (zerop (cl-decf left)) (buffer-live-p buffer))
+                                            (with-current-buffer buffer
+                                              ;; Call through the advice: only it takes a region
+                                              (kitty-graphics--org-latex-preview-advice
+                                               #'org-latex-preview nil start stop))))))))))
+    (kitty-graphics--latex-start)))
+
+(defun kitty-graphics--latex-start ()
+  "Start queued jobs while fewer than `kitty-graphics--latex-max-processes' run."
+  (while (and kitty-graphics--latex-queued
+              (< kitty-graphics--latex-processes kitty-graphics--latex-max-processes))
+    (pcase-let* ((`(,directory ,commands ,from ,to ,done) (pop kitty-graphics--latex-queued))
+                 (default-directory directory)
+                 (base (file-name-sans-extension from)))
+      (cl-incf kitty-graphics--latex-processes)
+      (make-process
+       :name "kitty-graphics-latex" :noquery t :connection-type 'pipe
+       :buffer nil
+       :command (list "sh" "-c"
+                      ;; Take the image even when LaTeX failed but made one, as org does
+                      (format "%s; [ -f %s ] && cp -f %s %s; rm -f %s.*"
+                              (mapconcat (lambda (c) (concat "{ " c "; }")) commands "; ")
+                              (shell-quote-argument from) (shell-quote-argument from)
+                              (shell-quote-argument to) (shell-quote-argument base)))
+       :sentinel (lambda (proc _event)
+                   (unless (process-live-p proc)
+                     (cl-decf kitty-graphics--latex-processes)
+                     (unless (file-exists-p to)
+                       (puthash to t kitty-graphics--latex-failed))
+                     (kitty-graphics--latex-start)
+                     (funcall done)))))))
+
 (defun kitty-graphics--org-latex-preview-advice (orig-fn &optional arg beg end)
   "Around advice for `org-latex-preview'.
 Bypasses org's `display-graphic-p' guard so LaTeX fragments are
@@ -5997,11 +6085,15 @@ The image generation pipeline does not require a GUI."
                                              "\n\\usepackage[active,tightpage,textmath]{preview}"))
                                     (org-preview-latex-process-alist
                                      (kitty-graphics--latex-process-alist t)))
-                                (apply create string args))
+                                (apply #'kitty-graphics--latex-queue create string args))
                             (let ((org-preview-latex-process-alist
                                    (kitty-graphics--latex-process-alist nil)))
-                              (apply create string args))))))
-              (org--latex-preview-region start stop))))))
+                              (apply #'kitty-graphics--latex-queue create string args)))))
+                       (kitty-graphics--latex-batch (list nil)))
+              (org--latex-preview-region start stop)
+              (when (car kitty-graphics--latex-batch)
+                (kitty-graphics--latex-run (car kitty-graphics--latex-batch) (current-buffer)
+                                           (copy-marker start) (copy-marker stop t))))))))
     (funcall orig-fn arg beg end)))
 
 (defun kitty-graphics--org-make-preview-overlay-advice (orig-fn beg end movefile imagetype)
