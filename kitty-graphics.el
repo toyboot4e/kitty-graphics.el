@@ -5851,6 +5851,19 @@ commented line is removed, matching the org-mode comment behaviour."
 The terminal shrinks them: rendered at the size shown, their edges have
 only a few shades.")
 
+(defcustom kitty-graphics-latex-scale 1.0
+  "How much larger than the terminal font LaTeX previews in the terminal are.
+At 1.0 the 10pt font of the document has the size of the terminal font,
+whose digits may still be taller."
+  :type 'number
+  :group 'kitty-graphics)
+
+(defcustom kitty-graphics-latex-preamble ""
+  "LaTeX that ends the preamble of previews in the terminal.
+For example \\boldmath, for strokes as heavy as the terminal font's."
+  :type 'string
+  :group 'kitty-graphics)
+
 (defcustom kitty-graphics-latex-baseline 0.8
   "Where the terminal font's baseline is in a cell, as a fraction from the top.
 A LaTeX preview within a line puts its baseline there."
@@ -5945,12 +5958,15 @@ The image generation pipeline does not require a GUI."
                         ;; image.  Size by the cell width, 0.6 of the font size in a monospace
                         ;; font; the cell height includes line spacing.
                         :scale (* (or (plist-get org-format-latex-options :scale) 1.0)
+                                  kitty-graphics-latex-scale
                                   kitty-graphics--latex-supersample
                                   (/ (* 12 (car (kitty-graphics--cell-pixel-size))) 140.0))
                         ;; Add the cell geometry to the options, which org names cached images after
                         :kitty-graphics-cell (list (kitty-graphics--cell-pixel-size)
                                                    kitty-graphics--latex-supersample
-                                                   kitty-graphics-latex-baseline)))))
+                                                   kitty-graphics-latex-baseline))))
+                (org-format-latex-header (concat org-format-latex-header "\n"
+                                                 kitty-graphics-latex-preamble)))
             ;; Suppress clear-image-cache which requires a GUI frame.
             (cl-letf* (((symbol-function 'clear-image-cache) #'ignore)
                        (create (symbol-function 'org-create-formula-image))
