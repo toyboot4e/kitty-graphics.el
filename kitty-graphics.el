@@ -4873,17 +4873,57 @@ That of the text before the image, such as the spaces that center it."
 
 (defun kitty-graphics--draw-native-cells (ov image-id shown)
   "Put the first SHOWN columns of each row of IMAGE-ID in the slices of OV.
-Every row starts at the column of the first."
+Every row starts at the column of the first, and OV's badge, if any,
+ends the first row."
   (overlay-put ov 'kitty-graphics-shown-cols shown)
   (overlay-put ov 'kitty-graphics-column (kitty-graphics--image-column ov))
-  (let ((indent (make-string (overlay-get ov 'kitty-graphics-column) ?\s)))
+  (let* ((indent (make-string (overlay-get ov 'kitty-graphics-column) ?\s))
+         (badge (overlay-get ov 'kitty-graphics-badge))
+         (free (- shown (string-width (or badge "")))))
     (dolist (slice (overlay-get ov 'kitty-graphics-native))
       (overlay-put slice 'display
                    (mapconcat (lambda (row)
-                                (concat (if (= row 0) "" indent)
-                                        (kitty-graphics--native-row image-id row shown)
-                                        "\n"))
+                                (concat
+                                 (if (= row 0) "" indent)
+                                 ;; End the row with the badge: a cell after it would
+                                 ;; have to name its column
+                                 (if (and badge (= row 0) (> free 3))
+                                     (concat (kitty-graphics--native-row image-id row free)
+                                             badge)
+                                   (kitty-graphics--native-row image-id row shown))
+                                 "\n"))
                               (overlay-get slice 'kitty-graphics-slice-rows) "")))))
+
+(defface kitty-graphics-badge '((t :inherit default :inverse-video t))
+  "Face of the badge on the still image of a video or an animation."
+  :group 'kitty-graphics)
+
+(defvar kitty-graphics--video nil
+  "The video whose frame is being displayed, or nil.")
+
+(defun kitty-graphics--animated-p (file)
+  "Return non-nil if FILE is a GIF, WebP or PNG image with several frames."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (let ((case-fold-search nil))
+      (ignore-errors (insert-file-contents-literally file nil 0 4096))
+      (cond
+       ((looking-at-p "GIF8")
+        (erase-buffer)
+        (ignore-errors (insert-file-contents-literally file nil 0 (* 8 1024 1024)))
+        (goto-char (point-min))
+        ;; Look for a second frame's graphic control extension
+        (search-forward "\x21\xf9\x04" nil t 2))
+       ((looking-at-p "RIFF....WEBPVP8X")
+        (/= 0 (logand 2 (char-after 21))))
+       ((looking-at-p "\x89PNG")
+        (search-forward "acTL" nil t))))))
+
+(defun kitty-graphics--badge (file)
+  "Return the badge that tells FILE's still image from a plain image, or nil."
+  (when-let* ((moving (or kitty-graphics--video (and (kitty-graphics--animated-p file) file))))
+    (propertize (format " ► %s " (downcase (file-name-extension moving)))
+                'face 'kitty-graphics-badge)))
 
 (defun kitty-graphics--columns-at (pos)
   "Return the columns from POS to the edge of the narrowest window of the buffer.
@@ -4938,6 +4978,7 @@ the old placement (same PID, new dimensions/position) without a
 delete step, avoiding visual glitches in some terminals."
   (let ((ov (make-overlay beg end nil t nil))
         (pid (or reuse-pid (kitty-graphics--alloc-placement-id))))
+    (overlay-put ov 'kitty-graphics-badge (kitty-graphics--badge file))
     ;; Reserve the image's cells: placeholder cells that Emacs draws where
     ;; it can, else blanks that refresh paints over.
     (if (kitty-graphics--native-cells-p)
@@ -5802,7 +5843,7 @@ user knows why their videos have no thumbnails."
       (let* ((file (expand-file-name file))
              (attrs (file-attributes file))
              (mtime (format-time-string "%s" (nth 5 attrs)))
-             (key (sha1 (format "%s\0%s" file mtime)))
+             (key (sha1 (format "%s\0%s\0%s" file mtime kitty-graphics-video-thumbnail-seek)))
              (out (expand-file-name (concat key ".png")
                                     kitty-graphics--video-thumbnail-cache-dir)))
         (if (file-exists-p out)
@@ -5813,7 +5854,7 @@ user knows why their videos have no thumbnails."
                                "-ss" kitty-graphics-video-thumbnail-seek
                                "-i" file
                                "-frames:v" "1"
-                               "-vf" "scale=640:-1"
+                               "-vf" "scale='min(1600,iw)':-1"
                                out)
                          kitty-graphics-process-timeout nil)))
             (kitty-graphics--log "video-thumbnail: status=%s file=%s out=%s"
@@ -5900,15 +5941,22 @@ would otherwise make every relative image path fail to resolve."
                                 (t path))))
                     (when (and file
                                (file-exists-p (expand-file-name file))
-                               (kitty-graphics--image-file-p file)
+                               (or (kitty-graphics--image-file-p file)
+                                   (kitty-graphics--video-extension-p file))
                                (not (cl-some (lambda (ov)
                                                (overlay-get ov 'kitty-graphics))
                                              (overlays-in link-beg link-end))))
                       (kitty-graphics--log "org-display: found link %s at %d..%d"
                                       file link-beg link-end)
                       (condition-case err
-                          (kitty-graphics--org-display-image
-                           (expand-file-name file) link-beg link-end)
+                          (let* ((file (expand-file-name file))
+                                 (kitty-graphics--video
+                                  (and (kitty-graphics--video-extension-p file) file))
+                                 (image (if kitty-graphics--video
+                                            (kitty-graphics--video-thumbnail file)
+                                          file)))
+                            (when image
+                              (kitty-graphics--org-display-image image link-beg link-end)))
                         (error
                          (kitty-graphics--log "org-display: ERROR %s: %s"
                                          file (error-message-string err))
