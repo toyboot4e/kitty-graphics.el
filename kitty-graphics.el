@@ -540,7 +540,8 @@ terminal is treated as fresh."
     (set-terminal-parameter term 'kitty-graphics-tmux-version nil)
     (set-terminal-parameter term 'kitty-graphics-tmux-passthrough nil)
     (set-terminal-parameter term 'kitty-graphics-transmitted nil)
-    (set-terminal-parameter term 'kitty-graphics-virtual-dims nil)))
+    (set-terminal-parameter term 'kitty-graphics-virtual-dims nil)
+    (set-terminal-parameter term 'kitty-graphics-virtual-dims-lost nil)))
 
 ;; Kitty stores transmitted image data per terminal: an `a=t' transmit to
 ;; client A's tty does not exist on client B's tty.  The global file->id
@@ -1681,7 +1682,8 @@ forever."
           (kitty-graphics--log "transmit-drain: id=%d term=%s (queued=%d)"
                           id term (length kitty-graphics--transmit-queue))
           (when (kitty-graphics--with-terminal term
-                  (kitty-graphics--kitty-prepare file id))
+                  (and (kitty-graphics--kitty-prepare file id)
+                       (kitty-graphics--restore-virtual-placement term id)))
             (setq kitty-graphics--transmit-drain-succeeded t))))))
   (unless kitty-graphics--transmit-queue
     (when kitty-graphics--transmit-drain-timer
@@ -4098,7 +4100,28 @@ the next placement."
     (when h
       (kitty-graphics--log "forget-terminal-transmits: dropping %d ids after resize"
                       (hash-table-count h))
-      (clrhash h))))
+      (clrhash h)))
+  ;; Keep the sizes of the virtual placements, to register each again right
+  ;; after its image is re-sent: a re-send drops the placement, and
+  ;; `kitty-graphics--register-virtual-placement' would skip it as unchanged.
+  (when-let* ((dims (terminal-parameter term 'kitty-graphics-virtual-dims)))
+    (let ((lost (terminal-parameter term 'kitty-graphics-virtual-dims-lost)))
+      (unless lost
+        (setq lost (make-hash-table))
+        (set-terminal-parameter term 'kitty-graphics-virtual-dims-lost lost))
+      (maphash (lambda (id size) (puthash id size lost)) dims)))
+  (set-terminal-parameter term 'kitty-graphics-virtual-dims nil))
+
+(defun kitty-graphics--restore-virtual-placement (term id)
+  "Register again the virtual placement that sending ID to TERM dropped.
+Without it the placeholder cells show nothing until the next refresh
+registers it.  Return non-nil."
+  (when-let* ((lost (terminal-parameter term 'kitty-graphics-virtual-dims-lost))
+              (size (gethash id lost)))
+    (remhash id lost)
+    (when (eq (kitty-graphics--effective-placement-mode) 'placeholder)
+      (kitty-graphics--register-virtual-placement id (car size) (cdr size))))
+  t)
 
 (defun kitty-graphics--window-layout-changed-p (frame)
   "Return non-nil if FRAME's window geometry changed since the last call.
@@ -4632,8 +4655,9 @@ data and the per-terminal transmitted sets do not grow without bound."
         (kitty-graphics--with-terminal term
           (kitty-graphics--delete-by-id id))
         (kitty-graphics--terminal-unmark-transmitted term id)
-        (let ((dims-by-id (terminal-parameter term 'kitty-graphics-virtual-dims)))
-          (when dims-by-id (remhash id dims-by-id)))))
+        (dolist (param '(kitty-graphics-virtual-dims kitty-graphics-virtual-dims-lost))
+          (let ((dims-by-id (terminal-parameter term param)))
+            (when dims-by-id (remhash id dims-by-id))))))
     (let ((sixel-cleanup (alist-get 'cleanup (alist-get 'sixel kitty-graphics--backends))))
       (when sixel-cleanup (funcall sixel-cleanup file id)))))
 
@@ -4648,7 +4672,8 @@ other daemon clients."
       (kitty-graphics--with-terminal term
         (kitty-graphics--delete-all-images))
       (set-terminal-parameter term 'kitty-graphics-transmitted nil)
-      (set-terminal-parameter term 'kitty-graphics-virtual-dims nil)))
+      (set-terminal-parameter term 'kitty-graphics-virtual-dims nil)
+      (set-terminal-parameter term 'kitty-graphics-virtual-dims-lost nil)))
   (let ((sixel-ca (alist-get 'cleanup-all (alist-get 'sixel kitty-graphics--backends))))
     (when sixel-ca (funcall sixel-ca))))
 
