@@ -4682,6 +4682,26 @@ other daemon clients."
       (kitty-graphics--cache-touch file))
     id))
 
+(defun kitty-graphics--cache-key (file cols rows)
+  "Return the cache key of the image id that shows FILE as COLS x ROWS cells.
+The key is FILE, or one of its own for this size while FILE's id is
+shown at another size: a placeholder cell names an image only by its
+id, and the terminal keeps one virtual placement, one size, per id."
+  (let ((id (gethash file kitty-graphics--image-cache)))
+    (if (and id
+             (eq kitty-graphics--active-backend 'kitty)
+             (eq (kitty-graphics--effective-placement-mode) 'placeholder)
+             (seq-some (lambda (buf)
+                         (seq-some (lambda (ov)
+                                     (and (overlay-buffer ov)
+                                          (eql (overlay-get ov 'kitty-graphics-id) id)
+                                          (not (and (eql (overlay-get ov 'kitty-graphics-cols) cols)
+                                                    (eql (overlay-get ov 'kitty-graphics-rows) rows)))))
+                                   (buffer-local-value 'kitty-graphics--overlays buf)))
+                       (buffer-list)))
+        (format "%s\0%dx%d" file cols rows)
+      file)))
+
 (defun kitty-graphics--cache-remove (file)
   "Remove FILE from the cache and LRU list."
   (kitty-graphics--log "cache-remove: %s" (file-name-nondirectory file))
@@ -4882,10 +4902,10 @@ while `kitty-graphics-async-conversion' is enabled."
        (not (string-suffix-p ".png" file t))
        (not (kitty-graphics--png-cache-get file))))
 
-(defun kitty-graphics--start-async-prepare (file)
+(defun kitty-graphics--start-async-prepare (file key)
   "Convert FILE in the background, then force a refresh to place it.
 The caller has already created the overlay (blank placeholder) and
-registered FILE in the image cache; until the conversion lands,
+registered KEY in the image cache; until the conversion lands,
 `kitty-graphics--ensure-transmitted' defers placement.  On success the PNG
 is also stored for the Sixel backend and a forced refresh makes the
 image appear.  On failure the overlay and cache entry are removed,
@@ -4896,7 +4916,7 @@ matching the synchronous path's no-overlay-on-failure behaviour."
      (if (not png)
          (progn
            (kitty-graphics--log "async-prepare: conversion failed, dropping %s" file)
-           (kitty-graphics--cache-remove file)
+           (kitty-graphics--cache-remove key)
            (dolist (buf (buffer-list))
              (with-current-buffer buf
                (dolist (ov (copy-sequence kitty-graphics--overlays))
@@ -4916,8 +4936,6 @@ BEG/END span the overlay region.  MAX-COLS/MAX-ROWS limit size."
   (let* ((max-c (or max-cols kitty-graphics-max-width))
          (max-r (or max-rows kitty-graphics-max-height))
          (abs-file (expand-file-name file))
-         (cached-id (kitty-graphics--cache-get abs-file))
-         (image-id (or cached-id (kitty-graphics--alloc-id)))
          ;; Always compute dimensions fresh — they depend on max-cols/rows
          ;; which vary by display context (org inline vs image-mode vs dired).
          (dims (let ((px (kitty-graphics--image-pixel-size abs-file)))
@@ -4927,6 +4945,9 @@ BEG/END span the overlay region.  MAX-COLS/MAX-ROWS limit size."
                    (cons (min 40 max-c) (min 15 max-r)))))
          (cols (car dims))
          (rows (cdr dims))
+         (key (kitty-graphics--cache-key abs-file cols rows))
+         (cached-id (kitty-graphics--cache-get key))
+         (image-id (or cached-id (kitty-graphics--alloc-id)))
          (start (or beg (point)))
          (stop (or end (point))))
     (kitty-graphics--log "display-image: file=%s id=%d cols=%d rows=%d beg=%s end=%s cached=%s"
@@ -4935,12 +4956,12 @@ BEG/END span the overlay region.  MAX-COLS/MAX-ROWS limit size."
     (unless cached-id
       (if (kitty-graphics--async-prepare-p abs-file)
           (progn
-            (kitty-graphics--cache-put abs-file image-id)
-            (kitty-graphics--start-async-prepare abs-file))
+            (kitty-graphics--cache-put key image-id)
+            (kitty-graphics--start-async-prepare abs-file key))
         (when (funcall (kitty-graphics--backend-fn 'prepare) abs-file image-id)
-          (kitty-graphics--cache-put abs-file image-id))))
+          (kitty-graphics--cache-put key image-id))))
     ;; Create overlay with blank space (even for cached images, dims are fresh)
-    (when (or cached-id (gethash abs-file kitty-graphics--image-cache))
+    (when (or cached-id (gethash key kitty-graphics--image-cache))
       (let ((ov (kitty-graphics--make-overlay start stop image-id cols rows abs-file)))
         ;; Schedule initial render (force-redisplay: new overlay's display
         ;; property must be processed before `posn-at-point' measurement).
@@ -4985,17 +5006,18 @@ The buffer should be writable (caller handles `inhibit-read-only')."
     (let* ((img-start (point))
            (_ (insert "\n"))
            ;; Ensure image is transmitted (cache stores only the ID)
-           (cached-id (kitty-graphics--cache-get abs-file))
+           (key (kitty-graphics--cache-key abs-file img-cols img-rows))
+           (cached-id (kitty-graphics--cache-get key))
            (image-id (or cached-id (kitty-graphics--alloc-id))))
       (unless cached-id
         (if (kitty-graphics--async-prepare-p abs-file)
             (progn
-              (kitty-graphics--cache-put abs-file image-id)
-              (kitty-graphics--start-async-prepare abs-file))
+              (kitty-graphics--cache-put key image-id)
+              (kitty-graphics--start-async-prepare abs-file key))
           (when (funcall (kitty-graphics--backend-fn 'prepare) abs-file image-id)
-            (kitty-graphics--cache-put abs-file image-id))))
+            (kitty-graphics--cache-put key image-id))))
       ;; Create overlay at the scaled dimensions.
-      (when (or cached-id (gethash abs-file kitty-graphics--image-cache))
+      (when (or cached-id (gethash key kitty-graphics--image-cache))
         (kitty-graphics--make-overlay img-start (point) image-id
                                   img-cols img-rows abs-file reuse-pid)
         (kitty-graphics--schedule-refresh t)))))
