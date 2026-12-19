@@ -87,6 +87,12 @@
 (defvar org-preview-latex-image-directory)
 (defvar org-format-latex-options)
 (declare-function org-combine-plists "org-macs" (&rest plists))
+(declare-function org-before-first-heading-p "org" ())
+(declare-function org-back-to-heading "org" (&optional invisible-ok))
+(declare-function org-entry-end-position "org" ())
+(declare-function org-get-limited-outline-regexp "org" (&optional mode))
+;; Load `org-with-limited-levels' at compile time: it is a macro, else compiled as a call
+(eval-when-compile (require 'org-macs))
 (declare-function org-get-heading "org" (&optional no-tags no-todo no-priority no-comment))
 (declare-function org-link-display-format "ol" (s))
 (declare-function org-current-level "org" ())
@@ -5841,13 +5847,32 @@ The image generation pipeline does not require a GUI."
        ;; C-u = clear previews in region/subtree
        ((equal arg '(4))
         (kitty-graphics--org-clear-latex-preview beg end))
-       ;; C-u C-u = clear all previews in buffer
-       ((equal arg '(16))
+       ;; C-u C-u C-u = clear all previews in buffer, as org does
+       ((equal arg '(64))
         (kitty-graphics--org-clear-latex-preview))
-       ;; Default = generate and display previews
+       ;; Default = generate and display previews: of the buffer with C-u C-u, and else of the
+       ;; region, the fragment at point or the section, as org does
        (t
-        (let ((start (or beg (if (use-region-p) (region-beginning) (point-min))))
-              (stop (or end (if (use-region-p) (region-end) (point-max)))))
+        (let* ((at (and (null arg) (null beg) (not (use-region-p))
+                        (let ((context (org-element-context)))
+                          (and (memq (org-element-type context)
+                                     '(latex-fragment latex-environment))
+                               context))))
+               (start (cond (beg)
+                            ((equal arg '(16)) (point-min))
+                            ((use-region-p) (region-beginning))
+                            (at (org-element-property :begin at))
+                            ((org-before-first-heading-p) (point-min))
+                            (t (save-excursion
+                                 (org-with-limited-levels (org-back-to-heading t) (point))))))
+               (stop (cond (end)
+                           ((equal arg '(16)) (point-max))
+                           ((use-region-p) (region-end))
+                           (at (org-element-property :end at))
+                           (t (org-with-limited-levels (org-entry-end-position))))))
+          ;; Clear the old previews first: org replaces one with `delete-overlay',
+          ;; which leaves its image's cells behind
+          (kitty-graphics--org-clear-latex-preview start stop)
           ;; In terminal, face attributes may return "unspecified-fg" which
           ;; breaks org-latex-color-format.  Force concrete colors.
           (let ((org-format-latex-options
