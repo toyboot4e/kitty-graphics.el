@@ -5864,6 +5864,13 @@ For example \\boldmath, for strokes as heavy as the terminal font's."
   :type 'string
   :group 'kitty-graphics)
 
+(defcustom kitty-graphics-latex-embolden 0
+  "Pixels by which terminal LaTeX previews thicken their strokes.
+Applied at twice the shown size.  1 lies between the regular and the
+bold weight of a font."
+  :type 'natnum
+  :group 'kitty-graphics)
+
 (defcustom kitty-graphics-latex-baseline 0.8
   "Where the terminal font's baseline is in a cell, as a fraction from the top.
 A LaTeX preview within a line puts its baseline there."
@@ -5884,25 +5891,35 @@ With it, dvipng reports where the baseline of a fragment is."
                (zerop (call-process "kpsewhich" nil nil nil "preview.sty")))))
   kitty-graphics--latex-preview-sty)
 
-(defun kitty-graphics--latex-process-alist ()
-  "Return `org-preview-latex-process-alist' with dvipng padding to one cell.
-The baseline of the image is then where the text has it, rather than
-where centering the image cropped to its ink put it.  Needs preview.sty,
-for dvipng to report the baseline."
+(defun kitty-graphics--latex-process-alist (pad)
+  "Return `org-preview-latex-process-alist' with dvipng thickening strokes.
+With PAD non-nil, also pad the image to one cell, so that its baseline is
+where the text has it rather than where centering the image cropped to
+its ink put it.  Padding needs preview.sty, for dvipng to report the
+baseline."
   (let* ((alist (copy-tree org-preview-latex-process-alist))
          (dvipng (alist-get 'dvipng alist))
          (command (car (plist-get dvipng :transparent-image-converter)))
          (height (* kitty-graphics--latex-supersample (cdr (kitty-graphics--cell-pixel-size))))
-         (above (round (* kitty-graphics-latex-baseline height))))
+         (above (round (* kitty-graphics-latex-baseline height)))
+         (embolden (if (> kitty-graphics-latex-embolden 0)
+                       (format "-channel A -morphology Dilate Disk:%s +channel "
+                               kitty-graphics-latex-embolden)
+                     "")))
     (when (and command (string-prefix-p "dvipng " command) (executable-find "magick"))
-      (plist-put dvipng :transparent-image-converter
-                 (list (format (concat "out=$(%s --depth --height) || exit 1; "
-                                       "h=$(echo \"$out\" | sed -n 's/.*height=\\([0-9]*\\).*/\\1/p'); "
-                                       "d=$(echo \"$out\" | sed -n 's/.*depth=\\(-*[0-9]*\\).*/\\1/p'); "
-                                       "t=$((%d - h)); b=$((%d - d)); "
-                                       "magick %%O -background none -gravity north -splice 0x$((t > 0 ? t : 0)) "
-                                       "-gravity south -splice 0x$((b > 0 ? b : 0)) %%O || true")
-                               command above (- height above)))))
+      (cond
+       (pad
+        (plist-put dvipng :transparent-image-converter
+                   (list (format (concat "out=$(%s --depth --height) || exit 1; "
+                                         "h=$(echo \"$out\" | sed -n 's/.*height=\\([0-9]*\\).*/\\1/p'); "
+                                         "d=$(echo \"$out\" | sed -n 's/.*depth=\\(-*[0-9]*\\).*/\\1/p'); "
+                                         "t=$((%d - h)); b=$((%d - d)); "
+                                         "magick %%O %s-background none -gravity north -splice 0x$((t > 0 ? t : 0)) "
+                                         "-gravity south -splice 0x$((b > 0 ? b : 0)) %%O || true")
+                                 command above (- height above) embolden))))
+       ((not (string-empty-p embolden))
+        (plist-put dvipng :transparent-image-converter
+                   (list command (format "magick %%O %s%%O || true" embolden))))))
     alist))
 
 (defun kitty-graphics--latex-dims (file inline)
@@ -5964,7 +5981,8 @@ The image generation pipeline does not require a GUI."
                         ;; Add the cell geometry to the options, which org names cached images after
                         :kitty-graphics-cell (list (kitty-graphics--cell-pixel-size)
                                                    kitty-graphics--latex-supersample
-                                                   kitty-graphics-latex-baseline))))
+                                                   kitty-graphics-latex-baseline
+                                                   kitty-graphics-latex-embolden))))
                 (org-format-latex-header (concat org-format-latex-header "\n"
                                                  kitty-graphics-latex-preamble)))
             ;; Suppress clear-image-cache which requires a GUI frame.
@@ -5978,9 +5996,11 @@ The image generation pipeline does not require a GUI."
                                      (concat org-format-latex-header
                                              "\n\\usepackage[active,tightpage,textmath]{preview}"))
                                     (org-preview-latex-process-alist
-                                     (kitty-graphics--latex-process-alist)))
+                                     (kitty-graphics--latex-process-alist t)))
                                 (apply create string args))
-                            (apply create string args)))))
+                            (let ((org-preview-latex-process-alist
+                                   (kitty-graphics--latex-process-alist nil)))
+                              (apply create string args))))))
               (org--latex-preview-region start stop))))))
     (funcall orig-fn arg beg end)))
 
