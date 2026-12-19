@@ -2244,7 +2244,7 @@ Returns nil when OV carries no failure marker."
                    (concat (kitty-graphics--make-blank-display
                             (overlay-get ov 'kitty-graphics-cols)
                             (overlay-get ov 'kitty-graphics-rows))
-                           "\n"))
+                           (kitty-graphics--line-end ov)))
       (kitty-graphics--log "sixel-place: %s changed on disk, retrying failed overlay"
                       file)
       nil))))
@@ -4688,6 +4688,13 @@ other daemon clients."
   (remhash file kitty-graphics--image-cache)
   (setq kitty-graphics--cache-lru (delete file kitty-graphics--cache-lru)))
 
+(defvar kitty-graphics--inline nil
+  "Non-nil while making the overlay of an image that sits within a line of text.")
+
+(defun kitty-graphics--line-end (ov)
+  "Return what ends the last row of OV's image: nothing for an image within a line."
+  (if (overlay-get ov 'kitty-graphics-inline) "" "\n"))
+
 (defun kitty-graphics--make-blank-display (cols rows)
   "Create a blank display string of COLS terminal columns x ROWS lines.
 Each line is propertized with face `default' to prevent org-link
@@ -4712,12 +4719,14 @@ the old placement (same PID, new dimensions/position) without a
 delete step, avoiding visual glitches in some terminals."
   (let ((ov (make-overlay beg end nil t nil))
         (pid (or reuse-pid (kitty-graphics--alloc-placement-id))))
+    (overlay-put ov 'kitty-graphics-inline kitty-graphics--inline)
     ;; Always reserve screen space with blank cells.  For placeholder
     ;; mode the actual U+10EEEE + diacritic cells get painted on top
     ;; by `kitty-graphics--emit-placeholder-cells' during refresh (Emacs's
     ;; display engine cannot emit those combining marks itself).
     (overlay-put ov 'display
-                 (concat (kitty-graphics--make-blank-display cols rows) "\n"))
+                 (concat (kitty-graphics--make-blank-display cols rows)
+                         (kitty-graphics--line-end ov)))
     (overlay-put ov 'face 'default)  ; override inherited faces (org-link underline etc.)
     (overlay-put ov 'kitty-graphics t)
     (overlay-put ov 'kitty-graphics-id image-id)
@@ -5883,7 +5892,13 @@ image via Kitty graphics instead of an Emacs image spec."
           ;; Size like org inline images so a wide display equation fits
           ;; the window; `fit' never enlarges, so normal text-sized
           ;; fragments are unchanged (`kitty-graphics-org-image-scale').
-          (kitty-graphics--org-display-image movefile beg end)
+          (if (save-excursion
+                (goto-char beg)
+                (looking-at-p "[ \t]*\\(?:\\$[^$]\\|\\\\(\\)"))
+              ;; An inline fragment takes one row, so the text around it stays on its line
+              (let ((kitty-graphics--inline t))
+                (kitty-graphics-display-image movefile beg end kitty-graphics-max-width 1))
+            (kitty-graphics--org-display-image movefile beg end))
           ;; Tag the most recently created overlay with org properties
           ;; so org-clear-latex-preview can find and clean it up.
           (when-let* ((ov (car kitty-graphics--overlays)))
