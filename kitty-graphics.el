@@ -5519,10 +5519,38 @@ stored images need no explicit deletion - they vanish with the terminal."
     (cancel-timer kitty-graphics--transmit-drain-timer)
     (setq kitty-graphics--transmit-drain-timer nil)))
 
+(defun kitty-graphics--keep-window-starts (frame)
+  "Give FRAME's windows back the starts within a line they had before resizing.
+After a window changes size, Emacs looks for such a start again, row by
+row from the start of the line, and stops at the first two rows that
+show one character.  An image showing several rows on each character
+thus scrolled a window that started within it back to its top, as when
+a tmux pane zoomed.  This runs before that and puts the start back once
+it has happened."
+  (let (starts)
+    (dolist (win (window-list frame 'nomini))
+      (with-current-buffer (window-buffer win)
+        (let ((start (window-start win)))
+          (when (and kitty-graphics--overlays
+                     (> start (point-min))
+                     (/= (char-before start) ?\n))
+            (push (cons win start) starts)))))
+    (when starts
+      (run-at-time
+       0 nil
+       (lambda ()
+         (pcase-dolist (`(,win . ,start) starts)
+           (when (and (window-live-p win) (/= (window-start win) start))
+             ;; Set it in the selected window, so that Emacs does not look for
+             ;; the start again
+             (with-selected-window win
+               (set-window-start win start t)))))))))
+
 (defun kitty-graphics--install-hooks ()
   "Install redisplay hooks for image refresh."
   (add-hook 'window-scroll-functions #'kitty-graphics--on-window-scroll)
   (add-hook 'window-size-change-functions #'kitty-graphics--on-window-change)
+  (add-hook 'window-size-change-functions #'kitty-graphics--keep-window-starts)
   (add-hook 'window-size-change-functions #'kitty-graphics--crop-native-images)
   (add-hook 'window-buffer-change-functions #'kitty-graphics--crop-native-images)
   (add-hook 'window-buffer-change-functions #'kitty-graphics--on-buffer-change)
@@ -5537,6 +5565,7 @@ stored images need no explicit deletion - they vanish with the terminal."
   "Remove redisplay hooks."
   (remove-hook 'window-scroll-functions #'kitty-graphics--on-window-scroll)
   (remove-hook 'window-size-change-functions #'kitty-graphics--on-window-change)
+  (remove-hook 'window-size-change-functions #'kitty-graphics--keep-window-starts)
   (remove-hook 'window-size-change-functions #'kitty-graphics--crop-native-images)
   (remove-hook 'window-buffer-change-functions #'kitty-graphics--crop-native-images)
   (remove-hook 'window-buffer-change-functions #'kitty-graphics--on-buffer-change)
