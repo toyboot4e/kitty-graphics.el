@@ -4856,13 +4856,56 @@ A window can only start at a character, so this lets it start within the image."
          slices)
     (dotimes (i count)
       (let ((slice (make-overlay (+ beg i) (if (= i (1- count)) end (+ beg i 1)) nil t nil)))
-        (overlay-put slice 'display
-                     (mapconcat (lambda (row)
-                                  (concat (kitty-graphics--native-row image-id row cols) "\n"))
-                                (number-sequence (* i per) (1- (min rows (* (1+ i) per)))) ""))
+        (overlay-put slice 'kitty-graphics-slice-rows
+                     (number-sequence (* i per) (1- (min rows (* (1+ i) per)))))
         (overlay-put slice 'face 'default)
         (push slice slices)))
-    (overlay-put ov 'kitty-graphics-native slices)))
+    (overlay-put ov 'kitty-graphics-native slices)
+    (kitty-graphics--draw-native-cells
+     ov image-id (min cols (or (kitty-graphics--columns-at beg) cols)))))
+
+(defun kitty-graphics--draw-native-cells (ov image-id shown)
+  "Put the first SHOWN columns of each row of IMAGE-ID in the slices of OV."
+  (overlay-put ov 'kitty-graphics-shown-cols shown)
+  (dolist (slice (overlay-get ov 'kitty-graphics-native))
+    (overlay-put slice 'display
+                 (mapconcat (lambda (row)
+                              (concat (kitty-graphics--native-row image-id row shown) "\n"))
+                            (overlay-get slice 'kitty-graphics-slice-rows) ""))))
+
+(defun kitty-graphics--columns-at (pos)
+  "Return the columns from POS to the edge of the narrowest window of the buffer.
+Nil when no window shows the current buffer."
+  (when-let* ((windows (get-buffer-window-list nil nil 'visible)))
+    (let ((before (save-excursion
+                    (goto-char pos)
+                    (+ (current-column)
+                       (apply #'max (mapcar (lambda (prop)
+                                              (let ((prefix (get-char-property pos prop)))
+                                                (if (stringp prefix) (string-width prefix) 0)))
+                                            '(line-prefix wrap-prefix)))
+                       ;; Leave room for the last line's number, which Emacs pads by 2: the
+                       ;; line-number column may widen as the window scrolls
+                       (if display-line-numbers
+                           (+ 2 (max (or display-line-numbers-width 0)
+                                     (length (number-to-string
+                                              (line-number-at-pos (point-max) t)))))
+                         0)))))
+      (max 1 (- (apply #'min (mapcar #'window-max-chars-per-line windows)) before)))))
+
+(defun kitty-graphics--crop-native-images (frame)
+  "Crop the images on FRAME at the edge of their window.
+Emacs would otherwise wrap their rows of cells, tearing the image apart."
+  (dolist (buf (delete-dups (mapcar #'window-buffer (window-list frame 'nomini))))
+    (with-current-buffer buf
+      (dolist (ov kitty-graphics--overlays)
+        (when (and (overlay-buffer ov) (overlay-get ov 'kitty-graphics-native))
+          (let ((shown (min (overlay-get ov 'kitty-graphics-cols)
+                            (or (kitty-graphics--columns-at (overlay-start ov))
+                                (overlay-get ov 'kitty-graphics-cols)))))
+            (unless (eql shown (overlay-get ov 'kitty-graphics-shown-cols))
+              (kitty-graphics--draw-native-cells
+               ov (overlay-get ov 'kitty-graphics-id) shown))))))))
 
 (defun kitty-graphics--make-overlay (beg end image-id cols rows file &optional reuse-pid)
   "Create overlay from BEG to END for image IMAGE-ID (COLS x ROWS).
@@ -5466,6 +5509,8 @@ stored images need no explicit deletion - they vanish with the terminal."
   "Install redisplay hooks for image refresh."
   (add-hook 'window-scroll-functions #'kitty-graphics--on-window-scroll)
   (add-hook 'window-size-change-functions #'kitty-graphics--on-window-change)
+  (add-hook 'window-size-change-functions #'kitty-graphics--crop-native-images)
+  (add-hook 'window-buffer-change-functions #'kitty-graphics--crop-native-images)
   (add-hook 'window-buffer-change-functions #'kitty-graphics--on-buffer-change)
   (add-hook 'post-command-hook #'kitty-graphics--on-redisplay)
   (add-hook 'kill-buffer-hook #'kitty-graphics--kill-buffer-hook)
@@ -5478,6 +5523,8 @@ stored images need no explicit deletion - they vanish with the terminal."
   "Remove redisplay hooks."
   (remove-hook 'window-scroll-functions #'kitty-graphics--on-window-scroll)
   (remove-hook 'window-size-change-functions #'kitty-graphics--on-window-change)
+  (remove-hook 'window-size-change-functions #'kitty-graphics--crop-native-images)
+  (remove-hook 'window-buffer-change-functions #'kitty-graphics--crop-native-images)
   (remove-hook 'window-buffer-change-functions #'kitty-graphics--on-buffer-change)
   (remove-hook 'post-command-hook #'kitty-graphics--on-redisplay)
   (remove-hook 'kill-buffer-hook #'kitty-graphics--kill-buffer-hook)
