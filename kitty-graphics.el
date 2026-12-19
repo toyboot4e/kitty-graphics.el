@@ -87,6 +87,11 @@
 (defvar org-preview-latex-image-directory)
 (defvar org-format-latex-options)
 (declare-function org-combine-plists "org-macs" (&rest plists))
+(declare-function org-property-or-variable-value "org" (var &optional inherit))
+(declare-function org-element-at-point "org-element" (&optional pom cached-only))
+(declare-function org-element-properties-mapc "org-element-ast"
+                  (fun node &optional undefer))
+(declare-function org-export-read-attribute "ox" (attribute element &optional property))
 (declare-function org-get-heading "org" (&optional no-tags no-todo no-priority no-comment))
 (declare-function org-link-display-format "ol" (s))
 (declare-function org-current-level "org" ())
@@ -4688,6 +4693,9 @@ other daemon clients."
   (remhash file kitty-graphics--image-cache)
   (setq kitty-graphics--cache-lru (delete file kitty-graphics--cache-lru)))
 
+(defvar kitty-graphics--dims nil
+  "When non-nil, the (COLS . ROWS) of images `kitty-graphics-display-image' shows.")
+
 (defun kitty-graphics--make-blank-display (cols rows)
   "Create a blank display string of COLS terminal columns x ROWS lines.
 Each line is propertized with face `default' to prevent org-link
@@ -4920,11 +4928,12 @@ BEG/END span the overlay region.  MAX-COLS/MAX-ROWS limit size."
          (image-id (or cached-id (kitty-graphics--alloc-id)))
          ;; Always compute dimensions fresh — they depend on max-cols/rows
          ;; which vary by display context (org inline vs image-mode vs dired).
-         (dims (let ((px (kitty-graphics--image-pixel-size abs-file)))
-                 (if px
-                     (kitty-graphics--compute-cell-dims
-                      (car px) (cdr px) max-c max-r)
-                   (cons (min 40 max-c) (min 15 max-r)))))
+         (dims (or kitty-graphics--dims
+                   (let ((px (kitty-graphics--image-pixel-size abs-file)))
+                     (if px
+                         (kitty-graphics--compute-cell-dims
+                          (car px) (cdr px) max-c max-r)
+                       (cons (min 40 max-c) (min 15 max-r))))))
          (cols (car dims))
          (rows (cdr dims))
          (start (or beg (point)))
@@ -5558,11 +5567,72 @@ user knows why their videos have no thumbnails."
                             status file out)
             (when (and (eql status 0) (file-exists-p out)) out))))))))
 
+(defun kitty-graphics--org-attr-columns (pos)
+  "Return the columns that the :width of the image link at POS asks for, or nil.
+Read as org does when `org-image-actual-width' is nil or a list: from
+#+ATTR_ORG, else from the first #+ATTR_ line with a width.  X% and a
+fraction up to 2 are that part of the window width.  Pixels are those of
+a browser, whose 16px text is the size of the terminal font: 9.6 to a
+cell, which is 0.6 of that font wide.  Nil when POS is not at a link,
+such as a LaTeX fragment."
+  (let ((actual (org-property-or-variable-value 'org-image-actual-width)))
+    (when (and (listp actual)
+               (eq (org-element-type (save-excursion (goto-char pos) (org-element-context)))
+                   'link))
+      (require 'ox)
+      (let* ((paragraph (save-excursion (goto-char pos) (org-element-at-point)))
+             (attrs (let (attrs)
+                      (cl-flet ((collect (prop)
+                                  (when (string-prefix-p ":attr_" (symbol-name prop))
+                                    (push prop attrs))))
+                        ;; Use the mapper where org has it: org 9.7 defers
+                        ;; properties that the plist no longer holds
+                        (if (fboundp 'org-element-properties-mapc)
+                            (org-element-properties-mapc
+                             (lambda (prop _) (collect prop)) paragraph)
+                          (cl-loop for (prop _) on (nth 1 paragraph) by #'cddr
+                                   do (collect prop))))
+                      (cons :attr_org (nreverse (delq :attr_org attrs)))))
+             (width (seq-some (lambda (prop)
+                                (let ((width (org-export-read-attribute prop paragraph :width)))
+                                  (and (stringp width)
+                                       (string-match-p "\\`[+]?\\(?:[0-9]+\\(?:px\\)?\\'\\|[0-9.]+%\\|[0-9]*\\.[0-9]+\\)"
+                                                       width)
+                                       width)))
+                              attrs))
+             (window (get-buffer-window (current-buffer)))
+             (window-columns (if (window-live-p window) (window-body-width window) kitty-graphics-max-width)))
+        (cond
+         ((null width) (and (numberp (car actual)) (round (car actual) 9.6)))
+         ((string-suffix-p "%" width) (round (* window-columns (/ (string-to-number width) 100.0))))
+         ((string-match-p "\\." width)
+          (let ((part (string-to-number width)))
+            (and (<= part 2) (round (* window-columns part)))))
+         (t (max 1 (round (string-to-number width) 9.6))))))))
+
 (defun kitty-graphics--org-display-image (file start end)
   "Display org inline image FILE honoring `kitty-graphics-org-image-scale'.
 Mirrors `kitty-graphics--shr-display-image': `fit' scales into a
 window-relative box, a number scales by that factor, nil uses the full
-`kitty-graphics-max-width'/`kitty-graphics-max-height' caps."
+`kitty-graphics-max-width'/`kitty-graphics-max-height' caps.
+A :width of the link's #+ATTR_ lines sets the width instead, larger or
+smaller, as it does in a graphical frame."
+  (let* ((columns (and (derived-mode-p 'org-mode) (kitty-graphics--org-attr-columns start)))
+         (px (and columns (kitty-graphics--image-pixel-size file)))
+         (cell (and px (kitty-graphics--cell-pixel-size)))
+         (rows (and cell (max 1 (round (* columns (car cell) (cdr px)) (* (cdr cell) (car px))))))
+         (kitty-graphics--dims
+          (and rows
+               (if (> rows kitty-graphics-max-height)
+                   (cons (max 1 (round (* columns kitty-graphics-max-height) rows))
+                         kitty-graphics-max-height)
+                 (cons columns rows)))))
+    (if kitty-graphics--dims
+        (kitty-graphics-display-image file start end)
+      (kitty-graphics--org-display-image-scaled file start end))))
+
+(defun kitty-graphics--org-display-image-scaled (file start end)
+  "Display org inline image FILE honoring `kitty-graphics-org-image-scale'."
   (pcase kitty-graphics-org-image-scale
     ('fit
      (let ((box (kitty-graphics--fit-box (get-buffer-window (current-buffer))
