@@ -86,6 +86,8 @@
 (defvar org-image-actual-width)
 (defvar org-preview-latex-image-directory)
 (defvar org-format-latex-options)
+(defvar org-format-latex-header)
+(defvar org-preview-latex-process-alist)
 (declare-function org-combine-plists "org-macs" (&rest plists))
 (declare-function org-get-heading "org" (&optional no-tags no-todo no-priority no-comment))
 (declare-function org-link-display-format "ol" (s))
@@ -4689,10 +4691,14 @@ other daemon clients."
   (setq kitty-graphics--cache-lru (delete file kitty-graphics--cache-lru)))
 
 (defvar kitty-graphics--inline nil
-  "Non-nil while making the overlay of an image that sits within a line of text.")
+  "Non-nil while making the overlay of an image within a line of text.")
+
+(defvar kitty-graphics--dims nil
+  "When non-nil, the (COLS . ROWS) of images `kitty-graphics-display-image' shows.")
 
 (defun kitty-graphics--line-end (ov)
-  "Return what ends the last row of OV's image: nothing for an image within a line."
+  "Return what ends the last row of OV's image.
+Nothing for an image within a line, so the text after it stays there."
   (if (overlay-get ov 'kitty-graphics-inline) "" "\n"))
 
 (defun kitty-graphics--make-blank-display (cols rows)
@@ -4929,11 +4935,12 @@ BEG/END span the overlay region.  MAX-COLS/MAX-ROWS limit size."
          (image-id (or cached-id (kitty-graphics--alloc-id)))
          ;; Always compute dimensions fresh — they depend on max-cols/rows
          ;; which vary by display context (org inline vs image-mode vs dired).
-         (dims (let ((px (kitty-graphics--image-pixel-size abs-file)))
+         (dims (or kitty-graphics--dims
+                   (let ((px (kitty-graphics--image-pixel-size abs-file)))
                  (if px
                      (kitty-graphics--compute-cell-dims
                       (car px) (cdr px) max-c max-r)
-                   (cons (min 40 max-c) (min 15 max-r)))))
+                   (cons (min 40 max-c) (min 15 max-r))))))
          (cols (car dims))
          (rows (cdr dims))
          (start (or beg (point)))
@@ -5839,6 +5846,70 @@ commented line is removed, matching the org-mode comment behaviour."
 
 ;;;; LaTeX fragment preview integration
 
+(defconst kitty-graphics--latex-supersample 2
+  "How many times larger than shown LaTeX previews are rendered.
+The terminal shrinks them: rendered at the size shown, their edges have
+only a few shades.")
+
+(defcustom kitty-graphics-latex-baseline 0.8
+  "Where the terminal font's baseline is in a cell, as a fraction from the top.
+A LaTeX preview within a line puts its baseline there."
+  :type 'number
+  :group 'kitty-graphics)
+
+(defconst kitty-graphics--latex-inline-regexp "\\`[ \t]*\\(?:\\$[^$]\\|\\\\(\\)"
+  "Matches the start of a LaTeX fragment within a line: $...$ or \\(...\\).")
+
+(defvar kitty-graphics--latex-preview-sty 'unknown)
+
+(defun kitty-graphics--latex-preview-sty-p ()
+  "Return non-nil when LaTeX has preview.sty.
+With it, dvipng reports where the baseline of a fragment is."
+  (when (eq kitty-graphics--latex-preview-sty 'unknown)
+    (setq kitty-graphics--latex-preview-sty
+          (and (executable-find "kpsewhich")
+               (zerop (call-process "kpsewhich" nil nil nil "preview.sty")))))
+  kitty-graphics--latex-preview-sty)
+
+(defun kitty-graphics--latex-process-alist ()
+  "Return `org-preview-latex-process-alist' with dvipng padding to one cell.
+The baseline of the image is then where the text has it, rather than
+where centering the image cropped to its ink put it.  Needs preview.sty,
+for dvipng to report the baseline."
+  (let* ((alist (copy-tree org-preview-latex-process-alist))
+         (dvipng (alist-get 'dvipng alist))
+         (command (car (plist-get dvipng :transparent-image-converter)))
+         (height (* kitty-graphics--latex-supersample (cdr (kitty-graphics--cell-pixel-size))))
+         (above (round (* kitty-graphics-latex-baseline height))))
+    (when (and command (string-prefix-p "dvipng " command) (executable-find "magick"))
+      (plist-put dvipng :transparent-image-converter
+                 (list (format (concat "out=$(%s --depth --height) || exit 1; "
+                                       "h=$(echo \"$out\" | sed -n 's/.*height=\\([0-9]*\\).*/\\1/p'); "
+                                       "d=$(echo \"$out\" | sed -n 's/.*depth=\\(-*[0-9]*\\).*/\\1/p'); "
+                                       "t=$((%d - h)); b=$((%d - d)); "
+                                       "magick %%O -background none -gravity north -splice 0x$((t > 0 ? t : 0)) "
+                                       "-gravity south -splice 0x$((b > 0 ? b : 0)) %%O || true")
+                               command above (- height above)))))
+    alist))
+
+(defun kitty-graphics--latex-dims (file inline)
+  "Return the (COLS . ROWS) LaTeX preview FILE takes, or nil for an unknown size.
+Its pixels are `kitty-graphics--latex-supersample' times the cells'.  An
+INLINE one takes one row, and a display one at most the box that org
+images fit in."
+  (when-let* ((px (kitty-graphics--image-pixel-size file)))
+    (let* ((cell (kitty-graphics--cell-pixel-size))
+           (k kitty-graphics--latex-supersample)
+           (cols (max 1 (ceiling (car px) (* k (car cell)))))
+           (rows (max 1 (ceiling (cdr px) (* k (cdr cell))))))
+      (if inline
+          (cons cols 1)
+        (let* ((box (kitty-graphics--fit-box (get-buffer-window (current-buffer))
+                                             kitty-graphics-org-image-fit-width
+                                             kitty-graphics-org-image-fit-height))
+               (fit (min 1.0 (/ (float (car box)) cols) (/ (float (cdr box)) rows))))
+          (cons (max 1 (round (* cols fit))) (max 1 (round (* rows fit)))))))))
+
 (defun kitty-graphics--org-latex-preview-advice (orig-fn &optional arg beg end)
   "Around advice for `org-latex-preview'.
 Bypasses org's `display-graphic-p' guard so LaTeX fragments are
@@ -5874,9 +5945,26 @@ The image generation pipeline does not require a GUI."
                         ;; image.  Size by the cell width, 0.6 of the font size in a monospace
                         ;; font; the cell height includes line spacing.
                         :scale (* (or (plist-get org-format-latex-options :scale) 1.0)
-                                  (/ (* 12 (car (kitty-graphics--cell-pixel-size))) 140.0))))))
+                                  kitty-graphics--latex-supersample
+                                  (/ (* 12 (car (kitty-graphics--cell-pixel-size))) 140.0))
+                        ;; Add the cell geometry to the options, which org names cached images after
+                        :kitty-graphics-cell (list (kitty-graphics--cell-pixel-size)
+                                                   kitty-graphics--latex-supersample
+                                                   kitty-graphics-latex-baseline)))))
             ;; Suppress clear-image-cache which requires a GUI frame.
-            (cl-letf (((symbol-function 'clear-image-cache) #'ignore))
+            (cl-letf* (((symbol-function 'clear-image-cache) #'ignore)
+                       (create (symbol-function 'org-create-formula-image))
+                       ((symbol-function 'org-create-formula-image)
+                        (lambda (string &rest args)
+                          (if (and (string-match-p kitty-graphics--latex-inline-regexp string)
+                                   (kitty-graphics--latex-preview-sty-p))
+                              (let ((org-format-latex-header
+                                     (concat org-format-latex-header
+                                             "\n\\usepackage[active,tightpage,textmath]{preview}"))
+                                    (org-preview-latex-process-alist
+                                     (kitty-graphics--latex-process-alist)))
+                                (apply create string args))
+                            (apply create string args)))))
               (org--latex-preview-region start stop))))))
     (funcall orig-fn arg beg end)))
 
@@ -5892,13 +5980,13 @@ image via Kitty graphics instead of an Emacs image spec."
           ;; Size like org inline images so a wide display equation fits
           ;; the window; `fit' never enlarges, so normal text-sized
           ;; fragments are unchanged (`kitty-graphics-org-image-scale').
-          (if (save-excursion
-                (goto-char beg)
-                (looking-at-p "[ \t]*\\(?:\\$[^$]\\|\\\\(\\)"))
-              ;; An inline fragment takes one row, so the text around it stays on its line
-              (let ((kitty-graphics--inline t))
-                (kitty-graphics-display-image movefile beg end kitty-graphics-max-width 1))
-            (kitty-graphics--org-display-image movefile beg end))
+          (let ((kitty-graphics--inline
+                 (string-match-p kitty-graphics--latex-inline-regexp
+                                 (buffer-substring-no-properties beg (min end (+ beg 3))))))
+            (let ((kitty-graphics--dims (kitty-graphics--latex-dims movefile kitty-graphics--inline)))
+              (if (or kitty-graphics--inline kitty-graphics--dims)
+                  (kitty-graphics-display-image movefile beg end kitty-graphics-max-width 1)
+                (kitty-graphics--org-display-image movefile beg end))))
           ;; Tag the most recently created overlay with org properties
           ;; so org-clear-latex-preview can find and clean it up.
           (when-let* ((ov (car kitty-graphics--overlays)))
